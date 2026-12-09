@@ -266,17 +266,27 @@ gate, the playback deferral and the log with fake `ping`/`nmcli`/`systemctl`.
 **A Pi with a locked card** (the wall-panel recipe's `maint.sh ro`: root is an
 overlay, so `/var/lib` is RAM and the card sits read-only under
 `/media/root-ro`) would lose both files at every reboot. There the watchdog
-ends a run by unlocking the card for a moment, copying the two files to
-`/media/root-ro/var/lib/musicfig/` and locking it again - but only once an
-incident has reached the bounce stage, or when it recovers from one or from a
-watchdog reboot. A healthy network and a single missed check write nothing.
-After the reboot the files are back at their usual paths. Check the card is
-locked again with `findmnt -no OPTIONS /media/root-ro` (must start with `ro`);
-a card that could not be re-locked is logged (`cannot re-lock`) and is locked
-again by the next reboot. Such a Pi has no `/opt/musicfig`: copy
-`scripts/pi/netwatch.sh` to `/usr/local/sbin/musicfig-netwatch` (root, 0755)
-while the Pi is unlocked (`maint.sh rw` twice with a reboot between, then
-`maint.sh ro`). `NETWATCH_CARD_ROOT=` (empty) in the unit turns the copy off.
+unlocks the card for a moment, copies the two files to
+`/media/root-ro/var/lib/musicfig-netwatch/` and locks it again, at three
+moments only: the first bounce of an incident, every reboot it orders, and
+the recovery from either. A healthy network and a single missed check write
+nothing. After the reboot the first run copies them back to
+`/var/lib/musicfig/` (reading the card needs no unlock), so the backoff and
+the log carry on. The folder on the card must be a real directory owned by
+root; anything else is refused and recorded, because the copies are made as
+root. Every card command has a 15-second limit, so a failing card cannot
+hold up the bounce or the reboot.
+
+Check the card is locked again with `findmnt -no OPTIONS /media/root-ro`
+(must start with `ro`). A card that could not be unlocked or re-locked gets a
+line in `netwatch.log` (`cannot unlock` / `cannot re-lock`) and is locked
+again by the next reboot. Such a Pi has no `/opt/musicfig`, so `install.sh`
+does not run there: while the Pi is unlocked (`maint.sh rw` twice with a
+reboot between, then `maint.sh ro`), copy `scripts/pi/netwatch.sh` to
+`/usr/local/sbin/musicfig-netwatch` (root, 0755) and, on a first install, the
+`musicfig-netwatch.service` and `.timer` units from another pad Pi's
+`/etc/systemd/system/`, then `systemctl enable --now musicfig-netwatch.timer`.
+`Environment=NETWATCH_CARD_ROOT=` (empty) in the unit turns the copy off.
 
 ## Useful commands
 
