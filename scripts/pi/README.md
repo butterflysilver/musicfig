@@ -263,6 +263,32 @@ silent on a healthy Pi; systemd still logs each 2-minute run, hence the `-g`
 filter). `tests/test_netwatch.py` drives the ladder, the backoff, the link
 gate, the playback deferral and the log with fake `ping`/`nmcli`/`systemctl`.
 
+**A Pi with a locked card** (the wall-panel recipe's `maint.sh ro`: root is an
+overlay, so `/var/lib` is RAM and the card sits read-only under
+`/media/root-ro`) would lose both files at every reboot. There the watchdog
+unlocks the card for a moment, copies the two files to
+`/media/root-ro/var/lib/musicfig-netwatch/` and locks it again, at three
+moments only: the first bounce of an incident, every reboot it orders, and
+the recovery from either. A healthy network and a single missed check write
+nothing. The first run after a reboot copies them back to
+`/var/lib/musicfig/` (reading the card needs no unlock; the card's copy
+replaces anything already there), so the backoff and the log carry on. The folder on the card must be a real directory owned by
+root; anything else is refused and recorded, because the copies are made as
+root. The card commands that can block (mount, copy) are cut off after 15
+seconds, so a failing card should not hold up the bounce or the reboot.
+
+Check the card is locked again with `findmnt -no OPTIONS /media/root-ro`
+(must start with `ro`). A card that could not be unlocked or re-locked gets a
+`cannot unlock` / `cannot re-lock` line in the journal and in this boot's
+`netwatch.log` (which, not having reached the card, goes with the reboot),
+and is locked again by the next reboot. Such a Pi has no `/opt/musicfig`, so `install.sh`
+does not run there: while the Pi is unlocked (`maint.sh rw` twice with a
+reboot between, then `maint.sh ro`), copy `scripts/pi/netwatch.sh` to
+`/usr/local/sbin/musicfig-netwatch` (root, 0755) and, on a first install, the
+`musicfig-netwatch.service` and `.timer` units from another pad Pi's
+`/etc/systemd/system/`, then `systemctl enable --now musicfig-netwatch.timer`.
+`Environment=NETWATCH_CARD_ROOT=` (empty) in the unit turns the copy off.
+
 ## Useful commands
 
 ```
