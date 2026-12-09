@@ -263,6 +263,21 @@ silent on a healthy Pi; systemd still logs each 2-minute run, hence the `-g`
 filter). `tests/test_netwatch.py` drives the ladder, the backoff, the link
 gate, the playback deferral and the log with fake `ping`/`nmcli`/`systemctl`.
 
+**A Pi with a locked card** (the wall-panel recipe's `maint.sh ro`: root is an
+overlay, so `/var/lib` is RAM and the card sits read-only under
+`/media/root-ro`) would lose both files at every reboot. There the watchdog
+ends a run by unlocking the card for a moment, copying the two files to
+`/media/root-ro/var/lib/musicfig/` and locking it again - but only once an
+incident has reached the bounce stage, or when it recovers from one or from a
+watchdog reboot. A healthy network and a single missed check write nothing.
+After the reboot the files are back at their usual paths. Check the card is
+locked again with `findmnt -no OPTIONS /media/root-ro` (must start with `ro`);
+a card that could not be re-locked is logged (`cannot re-lock`) and is locked
+again by the next reboot. Such a Pi has no `/opt/musicfig`: copy
+`scripts/pi/netwatch.sh` to `/usr/local/sbin/musicfig-netwatch` (root, 0755)
+while the Pi is unlocked (`maint.sh rw` twice with a reboot between, then
+`maint.sh ro`). `NETWATCH_CARD_ROOT=` (empty) in the unit turns the copy off.
+
 ## Useful commands
 
 ```

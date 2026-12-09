@@ -1,7 +1,8 @@
 """scripts/pi/netwatch.sh: the escalation ladder (log -> bounce Wi-Fi ->
 reboot) driven with fake ip / ping / nmcli / systemctl / sleep on PATH, plus
 the reboot backoff and the persistent log that survive a reboot, the link
-gate on the reboot and the bounce deferral while a figure plays (life-ops #121).
+gate on the reboot and the bounce deferral while a figure plays (life-ops #121),
+and the copy of those two files onto the card of a locked (overlay-root) Pi.
 
 Needs bash (Git Bash on Windows, /bin/bash on a Pi); skipped without one.
 """
@@ -47,6 +48,16 @@ class NetwatchTests(unittest.TestCase):
                            'echo "GENERAL.STATE:30 (disconnected)"; fi;; esac')
         self.fake('systemctl', 'true')
         self.fake('sleep', 'true')
+        # A locked Pi's card: mounted read-only under card_root while / is an
+        # overlay. Off unless a test calls lock_card(); the fake mount fails
+        # when its marker file says so.
+        self.card_root = os.path.join(self.tmp, 'root-ro')
+        self.card_dir = os.path.join(self.card_root, 'var')
+        self.mounts = os.path.join(self.tmp, 'mounts')
+        self.mount_fails = os.path.join(self.tmp, 'mount-fails')
+        self.set_mounts(overlay=False)
+        self.fake('mount', '[ ! -e "$MOUNT_FAILS" ]')
+        self.fake('sync', 'true')
 
     def fake(self, name, body):
         path = os.path.join(self.bin, name)
@@ -64,6 +75,26 @@ class NetwatchTests(unittest.TestCase):
 
     def set_link(self, up):
         self._marker(self.link_up, up)
+
+    def set_mounts(self, overlay):
+        with open(self.mounts, 'w', newline='\n') as f:
+            f.write('proc /proc proc rw 0 0\n')
+            f.write('overlayroot / overlay rw 0 0\n' if overlay
+                    else '/dev/mmcblk0p2 / ext4 rw 0 0\n')
+
+    def lock_card(self):
+        os.makedirs(self.card_root, exist_ok=True)
+        self.set_mounts(overlay=True)
+
+    def card_file(self, name):
+        path = os.path.join(self.card_dir, name)
+        if not os.path.exists(path):
+            return None
+        with open(path) as f:
+            return f.read()
+
+    def mount_calls(self):
+        return [c for c in self.calls_made() if c.startswith('mount ')]
 
     def set_playing(self, playing):
         self._marker(self.playing, playing)
@@ -86,6 +117,10 @@ class NetwatchTests(unittest.TestCase):
             'NETWATCH_LOG': self.log,
             'NETWATCH_UPTIME_FILE': self.uptime,
             'NETWATCH_PLAYING_FILE': self.playing,
+            'NETWATCH_CARD_ROOT': self.card_root,
+            'NETWATCH_CARD_DIR': self.card_dir,
+            'NETWATCH_MOUNTS_FILE': self.mounts,
+            'MOUNT_FAILS': self.mount_fails,
         })
         env.update(env_overrides)
         proc = subprocess.run([BASH, SCRIPT], env=env, capture_output=True, text=True)
@@ -582,6 +617,90 @@ class NetwatchTests(unittest.TestCase):
         self.set_gateway(up=True)
         self.run_check()
         self.assertEqual(self.counter('deferrals'), 0)
+
+    # --- locked (overlay-root) Pi: the log and reboot count go to the card ---
+
+    def test_unlocked_pi_never_touches_mount(self):
+        self.set_gateway(up=False)
+        for _ in range(4):
+            self.run_check()
+        self.assertIn('systemctl reboot', self.calls_made())
+        self.assertEqual(self.mount_calls(), [])
+        self.assertIsNone(self.card_file('netwatch.log'))
+
+    def test_overlay_root_without_the_card_mount_is_left_alone(self):
+        self.set_mounts(overlay=True)      # card_root does not exist
+        self.set_gateway(up=False)
+        self.run_check()
+        self.run_check()
+        self.assertEqual(self.mount_calls(), [])
+
+    def test_locked_pi_saves_the_bounce_to_the_card_and_relocks_it(self):
+        self.lock_card()
+        self.set_gateway(up=False)
+        self.run_check()
+        self.assertEqual(self.mount_calls(), [])        # one miss: RAM only
+        self.run_check()
+        calls = self.calls_made()
+        rw = calls.index('mount -o remount,rw %s' % self.card_root)
+        ro = calls.index('mount -o remount,ro %s' % self.card_root)
+        self.assertLess(rw, ro)
+        self.assertLess(ro, calls.index('nmcli radio wifi off'))
+        self.assertIn('bouncing Wi-Fi', self.card_file('netwatch.log'))
+        self.assertFalse(os.path.exists(os.path.join(self.card_dir, 'netwatch.log.tmp')))
+
+    def test_locked_pi_saves_the_reboot_count_before_rebooting(self):
+        self.lock_card()
+        self.set_gateway(up=False)
+        for _ in range(4):
+            self.run_check()
+        calls = self.calls_made()
+        self.assertEqual(self.card_file('netwatch-reboots').strip(), '1')
+        self.assertIn('rebooting:', self.card_file('netwatch.log'))
+        last_ro = len(calls) - 1 - calls[::-1].index('mount -o remount,ro %s' % self.card_root)
+        self.assertLess(last_ro, calls.index('systemctl reboot'))
+
+    def test_locked_pi_saves_the_recovery_after_a_watchdog_reboot(self):
+        self.lock_card()
+        self.set_reboots(2)
+        self.run_check()
+        self.assertEqual(self.card_file('netwatch-reboots').strip(), '0')
+        self.assertIn('backoff reset', self.card_file('netwatch.log'))
+
+    def test_locked_pi_keeps_a_single_missed_check_in_ram(self):
+        self.lock_card()
+        self.set_gateway(up=False)
+        self.run_check()
+        self.set_gateway(up=True)
+        self.run_check()
+        self.assertEqual(self.mount_calls(), [])
+        self.assertTrue(any('reachable again after 1' in l for l in self.log_lines()))
+
+    def test_locked_pi_quiet_checks_never_unlock_the_card(self):
+        self.lock_card()
+        for _ in range(3):
+            self.run_check()
+        self.assertEqual(self.mount_calls(), [])
+
+    def test_card_that_will_not_unlock_does_not_break_the_ladder(self):
+        self.lock_card()
+        open(self.mount_fails, 'w').close()
+        self.set_gateway(up=False)
+        out = ''
+        for _ in range(4):
+            out += self.run_check()
+        self.assertIn('cannot unlock', out)
+        self.assertIn('nmcli radio wifi off', self.calls_made())
+        self.assertIn('systemctl reboot', self.calls_made())
+        self.assertIsNone(self.card_file('netwatch.log'))
+        self.assertNotIn('mount -o remount,ro %s' % self.card_root, self.calls_made())
+
+    def test_empty_card_root_turns_the_copy_off(self):
+        self.lock_card()
+        self.set_gateway(up=False)
+        self.run_check(NETWATCH_CARD_ROOT='')
+        self.run_check(NETWATCH_CARD_ROOT='')
+        self.assertEqual(self.mount_calls(), [])
 
 
 if __name__ == '__main__':

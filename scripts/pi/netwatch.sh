@@ -56,10 +56,26 @@
 #                 only record of what the watchdog did before a reboot. Kept
 #                 to the last LOG_KEEP lines.
 #
+# On a Pi whose card is locked (root on an overlay, the gsd-cloud kiosk
+# recipe's `maint.sh ro`: /var/lib is RAM and the card sits read-only under
+# CARD_ROOT) those two files would vanish with the reboot, so the backoff
+# never grew and the log never told the story. There, a run that has reached
+# the bounce stage (or is recovering from it, or from a watchdog reboot)
+# ends by unlocking the card, copying both files into CARD_DIR and locking
+# it again: a few small writes per incident, none while the network is fine
+# and none for a single missed check. The next boot's overlay shows the
+# copies at their usual paths. A card that cannot be unlocked or re-locked
+# is logged, never fatal.
+#
 # Overridable for tests (tests/test_netwatch.py) and for a different box:
 #   NETWATCH_STATE_DIR     where the failure counter lives (default /run/musicfig-netwatch)
 #   NETWATCH_STATE_PERSIST the consecutive-reboot counter (default /var/lib/musicfig/netwatch-reboots)
 #   NETWATCH_LOG           the persistent log (default /var/lib/musicfig/netwatch.log)
+#   NETWATCH_CARD_ROOT     where a locked Pi mounts its card read-only (default /media/root-ro;
+#                          empty turns the copy to the card off)
+#   NETWATCH_CARD_DIR      where on the card the two files go (default CARD_ROOT + the
+#                          directory of NETWATCH_STATE_PERSIST)
+#   NETWATCH_MOUNTS_FILE   /proc/mounts or a fake
 #   NETWATCH_UPTIME_FILE   /proc/uptime or a fake
 #   NETWATCH_TARGET        host to ping instead of the default gateway
 #   NETWATCH_IFACE         the Wi-Fi device whose link state nmcli reports (default wlan0)
@@ -73,6 +89,9 @@ set -euo pipefail
 STATE_DIR="${NETWATCH_STATE_DIR:-/run/musicfig-netwatch}"
 REBOOTS_FILE="${NETWATCH_STATE_PERSIST:-/var/lib/musicfig/netwatch-reboots}"
 LOG_FILE="${NETWATCH_LOG:-/var/lib/musicfig/netwatch.log}"
+CARD_ROOT="${NETWATCH_CARD_ROOT-/media/root-ro}"
+CARD_DIR="${NETWATCH_CARD_DIR:-${CARD_ROOT}$(dirname "${REBOOTS_FILE}")}"
+MOUNTS_FILE="${NETWATCH_MOUNTS_FILE:-/proc/mounts}"
 UPTIME_FILE="${NETWATCH_UPTIME_FILE:-/proc/uptime}"
 IFACE="${NETWATCH_IFACE:-wlan0}"
 PLAYING_FILE="${NETWATCH_PLAYING_FILE:-/run/musicfig/playing}"
@@ -139,6 +158,35 @@ remember_reboots() {
     echo "$1" > "${REBOOTS_FILE}" 2>/dev/null || log "cannot write ${REBOOTS_FILE}"
 }
 
+# A locked Pi: root is an overlay and the card is mounted under CARD_ROOT.
+card_locked() {
+    [[ -n "${CARD_ROOT}" && -d "${CARD_ROOT}" ]] || return 1
+    awk '$2 == "/" && $3 == "overlay" { found = 1 } END { exit !found }' "${MOUNTS_FILE}" 2>/dev/null
+}
+
+# Copy LOG_FILE and REBOOTS_FILE onto the card of a locked Pi (see the
+# header); a no-op everywhere else. Each file lands under a temporary name
+# and is renamed, so a power cut leaves the old copy or the new one. The
+# card is locked again whatever the copies did.
+save_to_card() {
+    card_locked || return 0
+    if ! mount -o remount,rw "${CARD_ROOT}" 2>/dev/null; then
+        log "cannot unlock ${CARD_ROOT}; the log and reboot count stay in RAM"
+        return 0
+    fi
+    local f dest
+    for f in "${LOG_FILE}" "${REBOOTS_FILE}"; do
+        [[ -f "${f}" ]] || continue
+        dest="${CARD_DIR}/$(basename "${f}")"
+        if ! { mkdir -p "${CARD_DIR}" && cp "${f}" "${dest}.tmp" && mv "${dest}.tmp" "${dest}"; } 2>/dev/null; then
+            rm -f "${dest}.tmp" 2>/dev/null || true
+            log "cannot copy ${f} to ${CARD_DIR}"
+        fi
+    done
+    sync 2>/dev/null || true
+    mount -o remount,ro "${CARD_ROOT}" 2>/dev/null         || log "cannot re-lock ${CARD_ROOT}; it stays writable until the next reboot"
+}
+
 # MIN_UPTIME_S * 2^reboots, capped at MAX_BACKOFF x (so the counter cannot
 # shift the threshold out of reach, whatever is in the file).
 reboot_threshold_s() {
@@ -203,6 +251,9 @@ if [[ "${reachable}" -eq 1 ]]; then
     remember 0
     if [[ "${bounces}" -gt 0 ]]; then remember_bounces 0; fi
     if [[ "${deferrals}" -gt 0 ]]; then remember_deferrals 0; fi
+    # The end of an incident that got as far as a bounce or a reboot is
+    # worth keeping on a locked Pi; a single missed check is not.
+    if [[ "${failures}" -ge "${BOUNCE_AT}" || "${reboots}" -gt 0 ]]; then save_to_card; fi
     exit 0
 fi
 
@@ -244,6 +295,7 @@ if [[ "${failures}" -ge "${REBOOT_AT}" ]]; then
         # Count it before ordering it, so the count survives the reboot.
         remember_reboots $((reboots + 1))
         record "rebooting: ${failures} consecutive failures, ${why}, up ${up}s (threshold ${need}s, watchdog reboot #$((reboots + 1)))"
+        save_to_card
         systemctl reboot
         exit 0
     else
@@ -255,11 +307,15 @@ if [[ "${failures}" -ge "${BOUNCE_AT}" ]]; then
     if [[ "${deferrals}" -lt "${MAX_DEFERRALS}" ]] && playing; then
         remember_deferrals $((deferrals + 1))
         record "playing; bounce deferred ($((deferrals + 1))/${MAX_DEFERRALS})"
+        save_to_card
         exit 0
     fi
     if [[ "${deferrals}" -gt 0 ]]; then remember_deferrals 0; fi
     remember_bounces $((bounces + 1))
     record "bouncing Wi-Fi"
+    # Before the bounce, not after: a run killed during the pause must not
+    # take the record of it along.
+    save_to_card
     # NetworkManager persists the radio switch; if this run is killed during
     # the pause the Pi would boot with Wi-Fi off, so the trap turns it back
     # on no matter how the script ends.
