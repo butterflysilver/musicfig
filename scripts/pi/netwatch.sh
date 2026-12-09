@@ -64,16 +64,17 @@
 # moments only: the first bounce of an incident, every reboot it orders, and
 # the recovery from either. That is a few small writes per incident however
 # long it lasts (the lines in between ride along with the next copy), none
-# while the network is fine and none for a single missed check. After the
-# reboot the first run copies them back to their usual paths (reading the
-# card needs no unlock). CARD_DIR is the watchdog's own directory and must
-# belong to root: the copies are made as root, and a directory the musicfig
-# user could write to would let it aim them at any file with a symlink. A
-# CARD_DIR that is a symlink or not root's is recorded and left alone.
-# Every card command
-# runs under CARD_TIMEOUT_S, so a dying card that hangs cannot hold up the
-# bounce or the reboot; one that cannot be unlocked or re-locked is recorded,
-# never fatal.
+# while the network is fine and none for a single missed check. The first
+# run after a reboot copies them back to their usual paths (reading the card
+# needs no unlock), over whatever is there: files written while the Pi was
+# unlocked for maintenance sit frozen on the card's own /var/lib and must
+# not win. CARD_DIR is the watchdog's own directory and must belong to root:
+# the copies are made as root, and a directory the musicfig user could write
+# to would let it aim them at any file with a symlink. A CARD_DIR that is a
+# symlink or not root's is recorded and left alone. The card commands that
+# can block run under CARD_TIMEOUT_S (TERM, then KILL), so a dying card
+# should not hold up the bounce or the reboot; one that cannot be unlocked
+# or re-locked is recorded, never fatal.
 #
 # Overridable for tests (tests/test_netwatch.py) and for a different box:
 #   NETWATCH_STATE_DIR     where the failure counter lives (default /run/musicfig-netwatch)
@@ -117,8 +118,10 @@ LOG_TRIM_AT=600
 PING_COUNT=3
 PING_WAIT_S=2
 BOUNCE_PAUSE_S=5
-# Per card command; four of them at most, well inside the unit's 90 s.
+# Per card command (plus CARD_KILL_S if it ignores TERM); the worst case of
+# a save still fits the unit's 90 s.
 CARD_TIMEOUT_S=15
+CARD_KILL_S=3
 
 log() { echo "netwatch: $*"; }
 
@@ -172,16 +175,31 @@ card_locked() {
 # whoever runs this (root), so nobody else can have planted links in it.
 card_dir_ok() { [[ -d "${CARD_DIR}" && ! -L "${CARD_DIR}" && -O "${CARD_DIR}" ]]; }
 
-# After a reboot a locked Pi's /var/lib is empty again: bring back what the
-# last save left on the card, before the counter is read. Only regular
-# files, and never over a file this boot has already written.
+bounded() { timeout -k "${CARD_KILL_S}" "${CARD_TIMEOUT_S}" "$@"; }
+
+# The first run after a reboot on a locked Pi brings back what the last save
+# left on the card, before the counter is read. The card's copy wins over a
+# file already at the usual path: nothing in RAM can be newer yet, and a
+# file there can only be a stale one from the card's own /var/lib. The
+# marker (tmpfs, gone with the reboot) keeps later runs from undoing what
+# this boot has written since; if it cannot be written, only missing files
+# are restored. The marker is set even when the card holds nothing yet, or
+# the first save of this boot would be read back over later lines. Regular
+# files only.
+RESTORED_FILE="${STATE_DIR}/restored"
 restore_from_card() {
-    card_locked && card_dir_ok || return 0
-    local f src
+    [[ -e "${RESTORED_FILE}" ]] && return 0
+    card_locked || return 0
+    local f src overwrite=1
+    : > "${RESTORED_FILE}" 2>/dev/null || overwrite=0
+    card_dir_ok || return 0
     for f in "${LOG_FILE}" "${REBOOTS_FILE}"; do
         src="${CARD_DIR}/$(basename "${f}")"
-        [[ -f "${src}" && ! -L "${src}" && ! -e "${f}" ]] || continue
-        { mkdir -p "$(dirname "${f}")" && cp "${src}" "${f}"; } 2>/dev/null             || log "cannot restore ${f} from ${CARD_DIR}"
+        [[ -f "${src}" && ! -L "${src}" ]] || continue
+        [[ "${overwrite}" -eq 1 || ! -e "${f}" ]] || continue
+        if ! { mkdir -p "$(dirname "${f}")" && rm -f "${f}" && bounded cp "${src}" "${f}"; } 2>/dev/null; then
+            log "cannot restore ${f} from ${CARD_DIR}"
+        fi
     done
 }
 restore_from_card
@@ -199,19 +217,21 @@ remember_reboots() {
 # killed in between - and the re-lock itself flushes the card.
 save_to_card() {
     card_locked || return 0
-    if ! timeout "${CARD_TIMEOUT_S}" mount -o remount,rw "${CARD_ROOT}" 2>/dev/null; then
+    if ! bounded mount -o remount,rw "${CARD_ROOT}" 2>/dev/null; then
         record "cannot unlock ${CARD_ROOT}; the log and reboot count stay in RAM"
         return 0
     fi
-    trap 'timeout "${CARD_TIMEOUT_S}" mount -o remount,ro "${CARD_ROOT}" >/dev/null 2>&1 || true' EXIT
+    trap 'bounded mount -o remount,ro "${CARD_ROOT}" >/dev/null 2>&1 || true' EXIT
     local f dest
     mkdir -p "${CARD_DIR}" 2>/dev/null || true
     if card_dir_ok; then
         for f in "${LOG_FILE}" "${REBOOTS_FILE}"; do
             [[ -f "${f}" ]] || continue
             dest="${CARD_DIR}/$(basename "${f}")"
-            # rm first: cp must create the temporary file, not follow one.
-            if ! { rm -f "${dest}.tmp"                    && timeout "${CARD_TIMEOUT_S}" cp "${f}" "${dest}.tmp"                    && mv -f "${dest}.tmp" "${dest}"; } 2>/dev/null; then
+            # rm first: cp must create the temporary file, not follow one;
+            # -T: the name itself is replaced, never moved into.
+            if ! { rm -f "${dest}.tmp" && bounded cp "${f}" "${dest}.tmp" \
+                   && mv -fT "${dest}.tmp" "${dest}"; } 2>/dev/null; then
                 rm -f "${dest}.tmp" 2>/dev/null || true
                 log "cannot copy ${f} to ${CARD_DIR}"
             fi
@@ -219,14 +239,14 @@ save_to_card() {
     else
         record "${CARD_DIR} is missing, a symlink or not owned by $(id -un 2>/dev/null || echo root); nothing saved to the card"
     fi
-    if ! timeout "${CARD_TIMEOUT_S}" mount -o remount,ro "${CARD_ROOT}" 2>/dev/null; then
+    if ! bounded mount -o remount,ro "${CARD_ROOT}" 2>/dev/null; then
         record "cannot re-lock ${CARD_ROOT}; it stays writable until the next reboot"
     fi
     trap - EXIT
 }
 
 # The first bounce of an incident is saved, later ones are not (a long
-# outage bounces every CHECK_INTERVAL); the marker goes with the recovery,
+# outage bounces at every check); the marker goes with the recovery,
 # or with the tmpfs at a reboot.
 SAVED_FILE="${STATE_DIR}/saved"
 save_once() {
