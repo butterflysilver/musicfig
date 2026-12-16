@@ -6,6 +6,13 @@ mp3_dir: /path/to/base/mp3/folder
 # Read once at startup: restart musicfig after changing it.
 lights: on
 
+# How long a figure must be off the pad before it counts as lifted (seconds,
+# default 1.5, allowed 0 to 10). A tag that sits badly on the pad is reported
+# as taken off and put back over and over; if it is back within this time
+# nothing is paused or restarted. Lifting a figure for real therefore takes
+# up to this long to pause. 0 = no wait (every lift acts at once).
+# tag_debounce_seconds: 1.5
+
 # Apple TV (optional): pairing from pyatv, plus two knobs for the youtube: action.
 # appletv_name: Game Room
 # appletv_id: "AA:BB:CC:DD:EE:FF"

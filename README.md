@@ -62,6 +62,7 @@ All identifiers below are the upstream sample tags or made up; nothing here is a
 ```yaml
 mp3_dir: /var/lib/musicfig/music
 lights: on
+# tag_debounce_seconds: 1.5   # a figure must be off the pad this long to count as lifted (0 = at once)
 
 # Which HomePod belongs to which room (room = MUSICFIG_ROOM, i.e. the Pi's hostname).
 room_homepods:
@@ -164,6 +165,14 @@ Notes:
   TV app movies: share the title in the TV app and use the full `https://tv.apple.com/us/movie/...` link.
 * A room with no entry in `room_homepods` makes `"@room"` resolve to nothing, so the tag falls back to its
   other actions rather than playing on the wrong speaker.
+* `tag_debounce_seconds` (top level, default `1.5`): how long a figure must be off the pad before it counts as
+  lifted. A tag that sits badly on the pad (a thin NFC sticker more than a LEGO figure) is reported as taken
+  off and put back again and again; without the wait every blip paused the film and then resumed or relaunched
+  it. A tag that is back within the wait - on any pad - never left as far as musicfig is concerned: nothing is
+  paused, restarted or re-run, and the log gets one `flap suppressed` line per tag per minute. The price is
+  that really lifting a figure now takes up to that long (1.5 s) to pause or stop what it started. Allowed
+  range 0 to 10; `0` turns the wait off (every lift acts at once, the old behaviour). Read from `tags.yml` on
+  every tap, so no restart is needed.
 * A Samsung TV is driven over its **local** API (`samsungtv_host`, the TV's IP; `samsungtv_mac`, its Wi-Fi
   MAC): `GET :8001/api/v2/` reports the power state with no auth, remote keys go over the `:8002` websocket
   (`samsungtvws`), and a TV in standby is woken with a Wake-on-LAN magic packet followed by KEY_POWER once it
