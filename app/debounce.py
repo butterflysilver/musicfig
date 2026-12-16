@@ -23,10 +23,12 @@ reads them one per pass, long after they happened:
   already behind us. The loop asks for due removals on every pass, so a
   removal that is past its deadline and still held means the loop was busy
   meanwhile - and the `added` was waiting in the queue all along.
-* After the loop was handed removals to apply, the removals still held get a
-  fresh window on the next call: that work may have blocked for seconds and
-  their `added` may be queued behind it. (A real placement leaves nothing
-  held: every held removal is handed back with it.)
+* After the loop was handed removals to apply, the removals still held are
+  put off by however long that work kept the loop busy (measured from the
+  hand-over to the next call): it may have blocked for seconds with their
+  `added` queued behind it. Only the busy time is added - the rest of each
+  window is kept, so a loop that was not blocked delays nothing. (A real
+  placement leaves nothing held: every held removal is handed back with it.)
 
 No USB, no globals, no logging: the loop passes events in and acts on what
 comes back, and the tests drive it with a fake clock.
@@ -43,8 +45,9 @@ LOG_INTERVAL = 60.0
 #   flap      True: the tag never left - ignore this `added` completely.
 #   from_pad  the pad the held removal was for (flap only; the tag may have
 #             come back on another pad).
-#   log_count flap only: how many flaps of this tag this log line stands for,
-#             0 when the line is rate-limited away.
+#   log_count flap only: how many flaps of this tag there were since its
+#             last log line, this one included; 0 when this one is
+#             rate-limited away (no line).
 #   removals  not a flap: the held removals [(identifier, pad), ...] to apply
 #             before the new tag is handled.
 Added = collections.namedtuple('Added', 'flap from_pad log_count removals')
@@ -53,8 +56,9 @@ Added = collections.namedtuple('Added', 'flap from_pad log_count removals')
 def window_seconds(value, default=DEFAULT_SECONDS):
     """`tag_debounce_seconds` from tags.yml as a number of seconds: the
     default when missing or not a number, clamped to 0..MAX_SECONDS.
-    0 switches the debounce off."""
-    if value is None:
+    0 (YAML `off` / `false` too) switches the debounce off; YAML `on` /
+    `true` names no length, so it means the default."""
+    if value is None or value is True:
         return default
     try:
         seconds = float(value)
@@ -70,22 +74,22 @@ class TagDebouncer():
     def __init__(self, clock=time.monotonic, log_interval=LOG_INTERVAL):
         self.clock = clock
         self.log_interval = log_interval
-        self._held = {}      # identifier -> [pad, window, deadline], oldest first
+        self._held = {}      # identifier -> [pad, deadline], oldest first
         self._flaps = {}     # identifier -> [time of the last log line, flaps not logged since]
-        self._rewind = False  # the loop was handed work since the last call
+        self._handed_at = None  # when the loop was last handed removals to apply
 
     def _settle(self):
-        """Give the held removals a fresh window if the loop has been busy
-        since the last call (see the module docstring)."""
-        if self._rewind:
-            self._rewind = False
-            now = self.clock()
+        """Put the held removals off by the time the loop spent applying
+        the removals it was handed (see the module docstring)."""
+        if self._handed_at is not None:
+            busy = self.clock() - self._handed_at
+            self._handed_at = None
             for held in self._held.values():
-                held[2] = now + held[1]
+                held[1] += busy
 
     def _hand_over(self, removals):
         if removals:
-            self._rewind = True
+            self._handed_at = self.clock()
         return removals
 
     def removed(self, identifier, pad, window):
@@ -102,7 +106,7 @@ class TagDebouncer():
             # gone since the first report, only the pad is news.
             held[0] = pad
         else:
-            self._held[identifier] = [pad, window, self.clock() + window]
+            self._held[identifier] = [pad, self.clock() + window]
         return []
 
     def added(self, identifier, pad):
@@ -123,7 +127,7 @@ class TagDebouncer():
         by no further packets at all."""
         self._settle()
         now = self.clock()
-        removals = [(gone, h[0]) for gone, h in self._held.items() if now >= h[2]]
+        removals = [(gone, h[0]) for gone, h in self._held.items() if now >= h[1]]
         for gone, _pad in removals:
             del self._held[gone]
         return self._hand_over(removals)

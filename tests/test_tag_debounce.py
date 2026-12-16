@@ -40,6 +40,9 @@ class WindowSecondsTests(unittest.TestCase):
         self.assertEqual(debounce.window_seconds(0), 0.0)
         self.assertEqual(debounce.window_seconds(False), 0.0)  # YAML `off`
 
+    def test_yaml_on_is_the_default_not_one_second(self):
+        self.assertEqual(debounce.window_seconds(True), 1.5)   # float(True) would be 1.0
+
     def test_clamped(self):
         self.assertEqual(debounce.window_seconds(-3), 0.0)
         self.assertEqual(debounce.window_seconds(3600), debounce.MAX_SECONDS)
@@ -140,21 +143,39 @@ class TagDebouncerTests(unittest.TestCase):
         self.clock.advance(0.6)
         self.assertEqual(self.d.due(), [(TAG, 2)])
 
-    def test_held_removals_get_a_fresh_window_after_the_loop_was_busy(self):
+    def test_held_removals_are_put_off_by_the_time_the_loop_was_busy(self):
         """due() hands a lift to the loop; applying it may block (lightshow
         join, player calls) while another tag's `added` queues up behind
-        stray packets. That other tag must not expire on the stale clock."""
+        stray packets. That other tag must not expire on the stale clock -
+        but it keeps what was left of its window, it does not get a new one."""
         self.d.removed(OTHER, 1, 1.5)
         self.clock.advance(1.0)
-        self.d.removed(TAG, 2, 1.5)
+        self.d.removed(TAG, 2, 1.5)         # due at +2.5
         self.clock.advance(0.6)
         self.assertEqual(self.d.due(), [(OTHER, 1)])
         self.clock.advance(5.0)             # applying that lift blocked
-        self.assertEqual(self.d.due(), [])  # TAG: fresh window, not expired
-        self.clock.advance(1.4)
+        self.assertEqual(self.d.due(), [])  # TAG: 0.9 s of its window still to run
+        self.clock.advance(0.8)
         self.assertEqual(self.d.due(), [])
         self.clock.advance(0.2)
         self.assertEqual(self.d.due(), [(TAG, 2)])
+
+    def test_second_figure_put_back_after_its_window_is_a_placement(self):
+        """Two figures lifted 1 s apart, the loop never blocked. The first
+        lift taking effect must not hand the second a new window: put back
+        1.9 s after its own lift (window 1.5) it is a real placement."""
+        self.d.removed(OTHER, 1, 1.5)
+        fired = []
+        for tick in range(1, 30):           # 100 ms read timeouts
+            self.clock.advance(0.1)
+            fired += self.d.due()
+            if tick == 10:
+                self.d.removed(TAG, 2, 1.5)  # lifted at +1.0
+            if tick == 29:                   # put back at +2.9
+                back = self.d.added(TAG, 2)
+        self.assertEqual(fired, [(OTHER, 1), (TAG, 2)])
+        self.assertFalse(back.flap)
+        self.assertEqual(back.removals, [])
 
     def test_zero_window_is_the_old_behaviour(self):
         self.assertEqual(self.d.removed(TAG, 2, 0), [(TAG, 2)])
@@ -377,6 +398,42 @@ class PadLoopTests(unittest.TestCase):
         self.assertEqual(self.launches, [URL])
         self.assertEqual(self.pauses, [])
         self.assertEqual(self.pad.paints[-2:], [(2, self.GREEN), (1, self.PURPLE)])
+
+    def test_flap_onto_another_pad_with_no_colour_on_record_paints_blue(self):
+        base = lego.Base.__new__(lego.Base)
+        base.BLUE = [0, 0, 255]
+        base.base = FakePad([], FakeClock())
+        base.tagFlapped(TAG, 1, debounce.Added(True, 2, 0, []), [0, 255, 0])
+        self.assertEqual(base.base.paints, [(2, self.GREEN), (1, self.BLUE)])
+
+    def test_two_figures_lifted_a_second_apart_second_put_back_late(self):
+        """The first lift taking effect must not restart the second one's
+        window: back 1.9 s after its lift, the second figure is placed
+        again (hook, blue, its action), not swallowed as a flap."""
+        self.run_loop(['added:2:' + TAG, 'added:1:' + OTHER,
+                       'removed:2:' + TAG] + [0.1] * 10 + ['removed:1:' + OTHER] + [0.1] * 19
+                      + ['added:1:' + OTHER, 0.1])
+        self.assertEqual(self.hook.call_count, 3)
+        self.assertEqual([p for p in self.pad.paints if p[0] == 1],
+                         [(1, self.BLUE), (1, self.RED), (1, self.GREEN), (1, self.BLUE), (1, self.RED)])
+
+    def test_placement_waits_for_the_pause_of_a_lift_it_applied(self):
+        """A different tag placed while a lift is still held applies that
+        lift on the spot; its Apple TV pause runs on a thread and must have
+        landed before the new tag's action can launch anything (disney and
+        netflix launches do not wait for it themselves)."""
+        order = []
+        real_wait = lego.Base.waitAppleTvPause
+
+        def wait(base):
+            real_wait(base)
+            order.append('waited, pauses=%d' % len(self.pauses))
+
+        with mock.patch.object(lego.Base, 'waitAppleTvPause', wait):
+            self.run_loop(['added:2:' + TAG, 'removed:2:' + TAG, 0.2, 'added:1:' + OTHER, 0.1])
+        # the first placement's own resume check waited with nothing paused;
+        # the second placement waited until the applied lift's pause was sent
+        self.assertEqual(order, ['waited, pauses=0', 'waited, pauses=1'])
 
 
 if __name__ == '__main__':

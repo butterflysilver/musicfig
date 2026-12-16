@@ -280,10 +280,8 @@ class Dimensions():
             return
         # Remembered so a tag that flaps from one pad to another can take its
         # colour along (Base.tagFlapped). Pad 0 is all three pads.
-        colours = getattr(self, 'pad_colours', None)
-        if colours is not None:
-            for p in ((1, 2, 3) if pad == 0 else (pad,)):
-                colours[p] = colour
+        for p in ((1, 2, 3) if pad == 0 else (pad,)):
+            self.pad_colours[p] = colour
         self.send_command([0x55, 0x06, 0xc0, 0x02, pad, colour[0],
                           colour[1], colour[2],])
         return
@@ -710,14 +708,14 @@ class Base():
         effect; only a tag that came back on ANOTHER pad needs a repaint.
         One log line per tag per minute, however long it flaps."""
         if flap.from_pad != pad:
-            colour = getattr(self.base, 'pad_colours', {}).get(flap.from_pad)
+            # No colour on record for the old pad: blue, "tap registered".
+            colour = self.base.pad_colours.get(flap.from_pad, self.BLUE)
             self.base.switch_pad(flap.from_pad, idle_colour)
-            if colour is not None:
-                self.base.switch_pad(pad, colour)
+            self.base.switch_pad(pad, colour)
         if flap.log_count:
             logger.info('tag %s on pad %s: flap suppressed (reported removed and added again; '
-                        '%s in the last %ds, see tag_debounce_seconds)'
-                        % (identifier, pad, flap.log_count, debounce.LOG_INTERVAL))
+                        '%s since the last line, see tag_debounce_seconds)'
+                        % (identifier, pad, flap.log_count))
 
     def startLego(self):
         global current_tag
@@ -783,6 +781,12 @@ class Base():
                     # effect first, as if their window had already passed.
                     for gone, gone_pad in flap.removals:
                         self.tagRemoved(gone, gone_pad, idle_colour)
+                    if flap.removals:
+                        # Such a lift's Apple TV pause runs on its own
+                        # thread and starts this instant: let it land before
+                        # anything below launches a title (not every action
+                        # waits for it itself), or it would act on the new one.
+                        self.waitAppleTvPause()
                     # Optional hook: any tag placed on the pad runs this
                     # command (e.g. wake the room's wall display) on its own
                     # thread, so a slow hook never delays the music and the

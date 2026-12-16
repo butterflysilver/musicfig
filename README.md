@@ -171,8 +171,9 @@ Notes:
   it. A tag that is back within the wait - on any pad - never left as far as musicfig is concerned: nothing is
   paused, restarted or re-run, and the log gets one `flap suppressed` line per tag per minute. The price is
   that really lifting a figure now takes up to that long (1.5 s) to pause or stop what it started. Allowed
-  range 0 to 10; `0` turns the wait off (every lift acts at once, the old behaviour). Read from `tags.yml` on
-  every tap, so no restart is needed.
+  range 0 to 10; `0` turns the wait off (every lift acts at once, the old behaviour). No restart is needed: a
+  changed value is picked up the next time a figure is really placed on the pad (that is when `tags.yml` is
+  re-read), not by a lift or a flap.
 * A Samsung TV is driven over its **local** API (`samsungtv_host`, the TV's IP; `samsungtv_mac`, its Wi-Fi
   MAC): `GET :8001/api/v2/` reports the power state with no auth, remote keys go over the `:8002` websocket
   (`samsungtvws`), and a TV in standby is woken with a Wake-on-LAN magic packet followed by KEY_POWER once it
