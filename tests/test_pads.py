@@ -42,6 +42,7 @@ class PadsStateMixin:
         """A Dimensions with the USB layer replaced by a call log."""
         d = lego.Dimensions.__new__(lego.Dimensions)
         d.dev = dev
+        d.pad_colours = {}
         d.sent = []
         d.send_command = d.sent.append
         return d
@@ -122,6 +123,23 @@ class DriverGateTests(PadsStateMixin, unittest.TestCase):
         lego.set_pads_off(False)
         d.switch_pad(0, GREEN)
         self.assertEqual(len(d.sent), 1)
+
+    def test_switch_pad_remembers_the_colour_per_pad(self):
+        """For a tag that flaps from one pad to another (Base.tagFlapped):
+        pad 0 is all three pads, a single pad overwrites only itself."""
+        d = self.driver()
+        d.switch_pad(0, GREEN)
+        self.assertEqual(d.pad_colours, {1: GREEN, 2: GREEN, 3: GREEN})
+        d.switch_pad(2, BLUE)
+        self.assertEqual(d.pad_colours, {1: GREEN, 2: BLUE, 3: GREEN})
+
+    def test_a_paint_dropped_while_off_is_not_remembered(self):
+        d = self.driver()
+        lego.set_pads_off(True)
+        d.switch_pad(2, BLUE)                 # dropped: the pad stays dark
+        self.assertEqual(d.pad_colours, {})
+        d.switch_pad(0, OFF)                  # the dark paint goes through
+        self.assertEqual(d.pad_colours, {1: OFF, 2: OFF, 3: OFF})
 
 
 class RepaintTests(PadsStateMixin, unittest.TestCase):

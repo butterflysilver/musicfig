@@ -10,6 +10,7 @@ import app.homepod as homepod
 import app.xboxctl as xboxctl
 import app.yoto_tracks as yoto_tracks
 import app.tags as nfctags
+import app.debounce as debounce
 import binascii
 import logging
 import os
@@ -171,6 +172,7 @@ class Dimensions():
         self._retry_at = 0.0
         self._last_error = None  # last failure logged, so repeats stay quiet
         self._gone_since = None  # set when a working pad disappears
+        self.pad_colours = {}    # pad -> the colour last painted on it (switch_pad)
         self.reconnect()
 
     def reconnect(self):
@@ -276,6 +278,10 @@ class Dimensions():
     def switch_pad(self, pad, colour):
         if _pads_off and any(colour):
             return
+        # Remembered so a tag that flaps from one pad to another can take its
+        # colour along (Base.tagFlapped). Pad 0 is all three pads.
+        for p in ((1, 2, 3) if pad == 0 else (pad,)):
+            self.pad_colours[p] = colour
         self.send_command([0x55, 0x06, 0xc0, 0x02, pad, colour[0],
                           colour[1], colour[2],])
         return
@@ -670,6 +676,47 @@ class Base():
         (or rebooted) pad runs its own light show and would stay lit."""
         self.base.switch_pad(0, self.OFF if _pads_off else idle_colour)
 
+    def tagDebounceSeconds(self, tags):
+        """`tag_debounce_seconds` (top level of tags.yml, default 1.5, 0 =
+        off): how long a `removed` is held before it counts as a lift."""
+        return debounce.window_seconds(tags.get('tag_debounce_seconds'))
+
+    def tagRemoved(self, identifier, pad, idle_colour):
+        """A figure really left the pad (its `removed` outlived the debounce
+        window, or the debounce is off)."""
+        if identifier == current_tag:
+            try:
+                self.lightshowThread.do_run = False
+                self.lightshowThread.join()
+            except AttributeError:
+                pass  # No lightshow thread running
+            self.pauseMp3()
+            homepod.stop()
+            self.stopYoto()
+            self.pauseAppleTv()
+            if spotify.activated():
+                spotify.pause()
+        # The lifted figure's pad goes back to idle, whatever
+        # colour its action gave it (after the lightshow, which
+        # blanks the pads as it ends).
+        self.base.switch_pad(pad, idle_colour)
+
+    def tagFlapped(self, identifier, pad, flap, idle_colour):
+        """A tag was reported removed and added again inside the debounce
+        window: it never left, so nothing is paused, resumed or relaunched.
+        Its pad kept the action's colour because the removal never took
+        effect; only a tag that came back on ANOTHER pad needs a repaint.
+        One log line per tag per minute, however long it flaps."""
+        if flap.from_pad != pad:
+            # No colour on record for the old pad: blue, "tap registered".
+            colour = self.base.pad_colours.get(flap.from_pad, self.BLUE)
+            self.base.switch_pad(flap.from_pad, idle_colour)
+            self.base.switch_pad(pad, colour)
+        if flap.log_count:
+            logger.info('tag %s on pad %s: flap suppressed (reported removed and added again; '
+                        '%s since the last line, see tag_debounce_seconds)'
+                        % (identifier, pad, flap.log_count))
+
     def startLego(self):
         global current_tag
         global previous_tag
@@ -700,34 +747,46 @@ class Base():
         #                   the figure is lifted.
         idle_colour = self.GREEN if switch_lights else self.OFF
         self.paintPadOnline(idle_colour)
+        # Flap debounce (app/debounce.py): a `removed` is held for
+        # tag_debounce_seconds and dropped if the same tag is `added` again.
+        flaps = debounce.TagDebouncer()
         while True:
             if self.base.reconnect():
                 # A pad just came (back) online: give it its idle colour.
                 self.paintPadOnline(idle_colour)
             self.repaintPads(idle_colour)
+            # Held removals whose window has passed: real lifts. Checked on
+            # every pass, because a lift is followed by no packets at all
+            # (update_nfc then returns None on its 100 ms read timeout).
+            for gone, gone_pad in flaps.due():
+                self.tagRemoved(gone, gone_pad, idle_colour)
             tag = self.base.update_nfc()
             if tag:
                 status = tag.split(':')[0]
                 pad = int(tag.split(':')[1])
                 identifier = tag.split(':')[2]
                 if status == 'removed':
-                    if identifier == current_tag:
-                        try:
-                            self.lightshowThread.do_run = False
-                            self.lightshowThread.join()
-                        except AttributeError:
-                            pass  # No lightshow thread running
-                        self.pauseMp3()
-                        homepod.stop()
-                        self.stopYoto()
-                        self.pauseAppleTv()
-                        if spotify.activated():
-                            spotify.pause()
-                    # The lifted figure's pad goes back to idle, whatever
-                    # colour its action gave it (after the lightshow, which
-                    # blanks the pads as it ends).
-                    self.base.switch_pad(pad, idle_colour)
+                    # Not a lift yet: held until the window has passed (the
+                    # loop above), unless the debounce is off (0).
+                    for gone, gone_pad in flaps.removed(identifier, pad, self.tagDebounceSeconds(tags)):
+                        self.tagRemoved(gone, gone_pad, idle_colour)
                 if status == 'added':
+                    flap = flaps.added(identifier, pad)
+                    if flap.flap:
+                        # The same tag's removal was still held: it never
+                        # left. No hook, no stop, no relaunch.
+                        self.tagFlapped(identifier, pad, flap, idle_colour)
+                        continue
+                    # A real placement. Lifts still held (other tags) take
+                    # effect first, as if their window had already passed.
+                    for gone, gone_pad in flap.removals:
+                        self.tagRemoved(gone, gone_pad, idle_colour)
+                    if flap.removals:
+                        # Such a lift's Apple TV pause runs on its own
+                        # thread and starts this instant: let it land before
+                        # anything below launches a title (not every action
+                        # waits for it itself), or it would act on the new one.
+                        self.waitAppleTvPause()
                     # Optional hook: any tag placed on the pad runs this
                     # command (e.g. wake the room's wall display) on its own
                     # thread, so a slow hook never delays the music and the
